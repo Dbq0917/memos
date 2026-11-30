@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	"github.com/usememos/memos/core/configuration"
 	"github.com/usememos/memos/core/instancesetting"
@@ -20,6 +21,90 @@ import (
 )
 
 const maxBatchGetInstanceSettings = 100
+
+// instanceSettingMaskPaths returns the mask paths relative to the setting's
+// inner message and whether the request asks for a whole-setting replacement.
+// A path may name the wrapper field first, as in
+// "notification_setting.email.smtp_port", or be relative to the inner message,
+// as in "email.smtp_port". An empty mask and a path naming the wrapper alone
+// both keep the whole-setting replacement behavior.
+func instanceSettingMaskPaths(mask *fieldmaskpb.FieldMask, key storepb.InstanceSettingKey) ([]string, bool, error) {
+	if mask == nil || len(mask.Paths) == 0 {
+		return nil, true, nil
+	}
+	wrapper := instanceSettingWrapperName(key)
+	paths := make([]string, 0, len(mask.Paths))
+	for _, rawPath := range mask.Paths {
+		path := strings.TrimSpace(rawPath)
+		if path == "" {
+			return nil, false, status.Error(codes.InvalidArgument, "update mask path must not be empty")
+		}
+		segments := strings.Split(path, ".")
+		if wrapperKey, ok := instanceSettingMaskWrapperKey(segments[0]); ok {
+			// "tags" is both the short wrapper name and the field holding the
+			// tag map, so a deeper path for TAGS is relative to the value.
+			ambiguousTagsPath := key == storepb.InstanceSettingKey_TAGS && segments[0] == "tags" && len(segments) > 1
+			if !ambiguousTagsPath {
+				if wrapperKey != key {
+					return nil, false, status.Errorf(codes.InvalidArgument, "update mask path %q does not apply to %s", path, wrapper)
+				}
+				if len(segments) == 1 {
+					return nil, true, nil
+				}
+				paths = append(paths, strings.Join(segments[1:], "."))
+				continue
+			}
+		}
+		paths = append(paths, path)
+	}
+	return paths, false, nil
+}
+
+// instanceSettingMaskWrapperKey resolves the InstanceSetting oneof field name
+// or short alias at the start of a mask path.
+func instanceSettingMaskWrapperKey(name string) (storepb.InstanceSettingKey, bool) {
+	switch name {
+	case "general_setting", "generalSetting", "general":
+		return storepb.InstanceSettingKey_GENERAL, true
+	case "storage_setting", "storageSetting", "storage":
+		return storepb.InstanceSettingKey_STORAGE, true
+	case "tags_setting", "tagsSetting", "tags":
+		return storepb.InstanceSettingKey_TAGS, true
+	case "notification_setting", "notificationSetting", "notification":
+		return storepb.InstanceSettingKey_NOTIFICATION, true
+	case "ai_setting", "aiSetting", "ai":
+		return storepb.InstanceSettingKey_AI, true
+	case "access_setting", "accessSetting", "access":
+		return storepb.InstanceSettingKey_ACCESS, true
+	case "usage_limits_setting", "usageLimitsSetting", "usage_limits":
+		return storepb.InstanceSettingKey_USAGE_LIMITS, true
+	default:
+		return storepb.InstanceSettingKey_INSTANCE_SETTING_KEY_UNSPECIFIED, false
+	}
+}
+
+// instanceSettingWrapperName maps a setting key to the InstanceSetting oneof
+// field that carries it.
+func instanceSettingWrapperName(key storepb.InstanceSettingKey) string {
+	switch key {
+	case storepb.InstanceSettingKey_GENERAL:
+		return "general_setting"
+	case storepb.InstanceSettingKey_STORAGE:
+		return "storage_setting"
+	case storepb.InstanceSettingKey_TAGS:
+		return "tags_setting"
+	case storepb.InstanceSettingKey_NOTIFICATION:
+		return "notification_setting"
+	case storepb.InstanceSettingKey_AI:
+		return "ai_setting"
+	case storepb.InstanceSettingKey_ACCESS:
+		return "access_setting"
+	case storepb.InstanceSettingKey_USAGE_LIMITS:
+		return "usage_limits_setting"
+	default:
+		return ""
+	}
+}
 
 type instanceSettingCaller struct {
 	user   *store.User
@@ -193,8 +278,6 @@ func (s *APIService) UpdateInstanceSetting(ctx context.Context, request *apipb.U
 	if _, err := ExtractInstanceSettingKeyFromName(request.InstanceSetting.Name); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid instance setting name: %v", err)
 	}
-	// TODO: Apply update_mask if specified
-	_ = request.UpdateMask
 
 	updateSetting := instancesetting.ToStore(request.InstanceSetting)
 	if updateSetting.Key == storepb.InstanceSettingKey_USAGE_LIMITS {
@@ -203,6 +286,24 @@ func (s *APIService) UpdateInstanceSetting(ctx context.Context, request *apipb.U
 			return nil, err
 		}
 		updateSetting.Value = &storepb.InstanceSetting_UsageLimitsSetting{UsageLimitsSetting: usageLimits}
+	}
+
+	// A non-empty update_mask names the fields to change. Merge them over the
+	// stored setting so fields the caller did not name keep their values. An
+	// empty mask keeps the whole-setting replacement legacy clients rely on.
+	maskPaths, replaceWhole, err := instanceSettingMaskPaths(request.UpdateMask, updateSetting.Key)
+	if err != nil {
+		return nil, err
+	}
+	if !replaceWhole {
+		mergedSetting, err := s.Store.MergeInstanceSetting(ctx, updateSetting, maskPaths)
+		if err != nil {
+			if errors.Is(err, store.ErrInvalidFieldMask) {
+				return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+			}
+			return nil, status.Errorf(codes.Internal, "failed to merge instance setting: %v", err)
+		}
+		updateSetting = mergedSetting
 	}
 
 	// Preserve write-only credential fields when the caller sends an empty value.

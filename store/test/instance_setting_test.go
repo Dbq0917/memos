@@ -476,6 +476,155 @@ func TestInstanceSettingNotificationSetting(t *testing.T) {
 	ts.Close()
 }
 
+func TestMaskedUpsertInstanceSetting(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ts := NewTestingStore(ctx, t)
+	defer ts.Close()
+
+	_, err := ts.UpsertInstanceSetting(ctx, &storepb.InstanceSetting{
+		Key: storepb.InstanceSettingKey_NOTIFICATION,
+		Value: &storepb.InstanceSetting_NotificationSetting{
+			NotificationSetting: &storepb.InstanceNotificationSetting{
+				Email: &storepb.InstanceNotificationSetting_EmailSetting{
+					Enabled:      true,
+					SmtpHost:     "smtp.example.com",
+					SmtpPort:     587,
+					SmtpUsername: "bot@example.com",
+					SmtpPassword: "secret",
+					FromEmail:    "bot@example.com",
+					FromName:     "Memos Bot",
+					UseTls:       true,
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	_, err = ts.MaskedUpsertInstanceSetting(ctx, &storepb.InstanceSetting{
+		Key: storepb.InstanceSettingKey_NOTIFICATION,
+		Value: &storepb.InstanceSetting_NotificationSetting{
+			NotificationSetting: &storepb.InstanceNotificationSetting{
+				Email: &storepb.InstanceNotificationSetting_EmailSetting{SmtpPort: 465},
+			},
+		},
+	}, []string{"email.smtp_port"})
+	require.NoError(t, err)
+
+	email, err := ts.GetInstanceNotificationSetting(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int32(465), email.Email.SmtpPort)
+	require.Equal(t, "secret", email.Email.SmtpPassword)
+	require.Equal(t, "bot@example.com", email.Email.FromEmail)
+	require.Equal(t, "Memos Bot", email.Email.FromName)
+	require.Equal(t, "smtp.example.com", email.Email.SmtpHost)
+	require.True(t, email.Email.Enabled)
+
+	_, err = ts.MaskedUpsertInstanceSetting(ctx, &storepb.InstanceSetting{
+		Key: storepb.InstanceSettingKey_NOTIFICATION,
+		Value: &storepb.InstanceSetting_NotificationSetting{
+			NotificationSetting: &storepb.InstanceNotificationSetting{
+				Email: &storepb.InstanceNotificationSetting_EmailSetting{SmtpPort: 25},
+			},
+		},
+	}, []string{"email.smtp_hoist"})
+	require.ErrorIs(t, err, store.ErrInvalidFieldMask)
+	unchanged, err := ts.GetInstanceNotificationSetting(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int32(465), unchanged.Email.SmtpPort)
+
+	// An empty mask keeps the whole-setting replacement behavior, so a sparse
+	// value clears the fields it does not carry.
+	_, err = ts.MaskedUpsertInstanceSetting(ctx, &storepb.InstanceSetting{
+		Key: storepb.InstanceSettingKey_NOTIFICATION,
+		Value: &storepb.InstanceSetting_NotificationSetting{
+			NotificationSetting: &storepb.InstanceNotificationSetting{
+				Email: &storepb.InstanceNotificationSetting_EmailSetting{SmtpPort: 2525},
+			},
+		},
+	}, nil)
+	require.NoError(t, err)
+	replaced, err := ts.GetInstanceNotificationSetting(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int32(2525), replaced.Email.SmtpPort)
+	require.Empty(t, replaced.Email.SmtpPassword)
+	require.Empty(t, replaced.Email.FromEmail)
+
+	// A masked map entry adds one tag without dropping the others.
+	_, err = ts.UpsertInstanceSetting(ctx, &storepb.InstanceSetting{
+		Key: storepb.InstanceSettingKey_TAGS,
+		Value: &storepb.InstanceSetting_TagsSetting{
+			TagsSetting: &storepb.InstanceTagsSetting{
+				Tags: map[string]*storepb.InstanceTagMetadata{
+					"bug": {BlurContent: true},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	_, err = ts.MaskedUpsertInstanceSetting(ctx, &storepb.InstanceSetting{
+		Key: storepb.InstanceSettingKey_TAGS,
+		Value: &storepb.InstanceSetting_TagsSetting{
+			TagsSetting: &storepb.InstanceTagsSetting{
+				Tags: map[string]*storepb.InstanceTagMetadata{
+					"spoiler": {BlurContent: true},
+				},
+			},
+		},
+	}, []string{"tags.spoiler"})
+	require.NoError(t, err)
+	tags, err := ts.GetInstanceTagsSetting(ctx)
+	require.NoError(t, err)
+	require.Contains(t, tags.Tags, "bug")
+	require.Contains(t, tags.Tags, "spoiler")
+
+	// A masked storage write keeps the configured storages and rebuilds the
+	// storage driver cache, the same invalidation a full upsert performs.
+	upserted, err := ts.UpsertInstanceSetting(ctx, &storepb.InstanceSetting{
+		Key: storepb.InstanceSettingKey_STORAGE,
+		Value: &storepb.InstanceSetting_StorageSetting{
+			StorageSetting: &storepb.InstanceStorageSetting{
+				DefaultStorageId: "primary",
+				Storages: []*storepb.Storage{
+					{
+						Id:   "primary",
+						Type: storepb.StorageType_STORAGE_TYPE_S3,
+						Config: &storepb.Storage_S3Config{S3Config: &storepb.StorageS3Config{
+							AccessKeyId:     "access-key",
+							AccessKeySecret: "secret",
+							Endpoint:        "https://s3.example.com",
+							Region:          "us-east-1",
+							Bucket:          "memos",
+						}},
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	configuredStorage := store.GetDefaultStorage(upserted.GetStorageSetting())
+	require.NotNil(t, configuredStorage)
+	cachedDriver, err := ts.StorageDriver(ctx, configuredStorage)
+	require.NoError(t, err)
+
+	_, err = ts.MaskedUpsertInstanceSetting(ctx, &storepb.InstanceSetting{
+		Key: storepb.InstanceSettingKey_STORAGE,
+		Value: &storepb.InstanceSetting_StorageSetting{
+			StorageSetting: &storepb.InstanceStorageSetting{
+				FilepathTemplate: "uploads/{filename}",
+			},
+		},
+	}, []string{"filepath_template"})
+	require.NoError(t, err)
+	storageSetting, err := ts.GetInstanceStorageSetting(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "uploads/{filename}", storageSetting.FilepathTemplate)
+	require.NotEmpty(t, storageSetting.Storages)
+	rebuiltDriver, err := ts.StorageDriver(ctx, configuredStorage)
+	require.NoError(t, err)
+	require.NotSame(t, cachedDriver, rebuiltDriver)
+}
+
 func TestInstanceSettingAISetting(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

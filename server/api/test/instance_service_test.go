@@ -852,6 +852,75 @@ func TestUpdateInstanceSetting(t *testing.T) {
 		require.Contains(t, err.Error(), "smtp password is required")
 	})
 
+	t.Run("UpdateInstanceSetting - update mask changes only named fields", func(t *testing.T) {
+		ts := NewTestService(t)
+		defer ts.Cleanup()
+
+		hostUser, err := ts.CreateHostUser(ctx, "mask-admin")
+		require.NoError(t, err)
+		adminCtx := ts.CreateUserContext(ctx, hostUser.ID)
+
+		_, err = ts.Service.UpdateInstanceSetting(adminCtx, &apipb.UpdateInstanceSettingRequest{
+			InstanceSetting: &apipb.InstanceSetting{
+				Name: "instance/settings/NOTIFICATION",
+				Value: &apipb.InstanceSetting_NotificationSetting_{
+					NotificationSetting: &apipb.InstanceSetting_NotificationSetting{
+						Email: &apipb.InstanceSetting_NotificationSetting_EmailSetting{
+							Enabled:      true,
+							SmtpHost:     "smtp.example.com",
+							SmtpPort:     587,
+							SmtpUsername: "bot@example.com",
+							SmtpPassword: "secret",
+							FromEmail:    "bot@example.com",
+							FromName:     "Memos Bot",
+							UseTls:       true,
+						},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		// The mask names only the port, so the password and sender keep their
+		// stored values even though the request does not carry them.
+		_, err = ts.Service.UpdateInstanceSetting(adminCtx, &apipb.UpdateInstanceSettingRequest{
+			InstanceSetting: &apipb.InstanceSetting{
+				Name: "instance/settings/NOTIFICATION",
+				Value: &apipb.InstanceSetting_NotificationSetting_{
+					NotificationSetting: &apipb.InstanceSetting_NotificationSetting{
+						Email: &apipb.InstanceSetting_NotificationSetting_EmailSetting{SmtpPort: 465},
+					},
+				},
+			},
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"notification_setting.email.smtp_port"}},
+		})
+		require.NoError(t, err)
+
+		stored, err := ts.Store.GetInstanceNotificationSetting(ctx)
+		require.NoError(t, err)
+		require.Equal(t, int32(465), stored.GetEmail().GetSmtpPort())
+		require.Equal(t, "secret", stored.GetEmail().GetSmtpPassword())
+		require.Equal(t, "bot@example.com", stored.GetEmail().GetFromEmail())
+		require.Equal(t, "Memos Bot", stored.GetEmail().GetFromName())
+
+		_, err = ts.Service.UpdateInstanceSetting(adminCtx, &apipb.UpdateInstanceSettingRequest{
+			InstanceSetting: &apipb.InstanceSetting{
+				Name: "instance/settings/NOTIFICATION",
+				Value: &apipb.InstanceSetting_NotificationSetting_{
+					NotificationSetting: &apipb.InstanceSetting_NotificationSetting{
+						Email: &apipb.InstanceSetting_NotificationSetting_EmailSetting{SmtpPort: 25},
+					},
+				},
+			},
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"notification_setting.email.smtp_hoist"}},
+		})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.Contains(t, err.Error(), "invalid update mask")
+		unchanged, err := ts.Store.GetInstanceNotificationSetting(ctx)
+		require.NoError(t, err)
+		require.Equal(t, int32(465), unchanged.GetEmail().GetSmtpPort())
+	})
+
 	t.Run("UpdateInstanceSetting - S3 secret is write-only and preserved on empty", func(t *testing.T) {
 		ts := NewTestService(t)
 		defer ts.Cleanup()
